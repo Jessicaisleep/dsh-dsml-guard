@@ -9,6 +9,7 @@
  * 跑法：node test/run.mjs   （退出码 0 = 全绿）
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import {
   createStreamSanitizer,
   sanitizeText,
@@ -838,6 +839,132 @@ test('llm/stream：thinking 段里的命令也被包围栏，且仍归到 reason
 //   有 default 时命名导出全被丢弃。若 `Config` 只写 `export const Config` 而没挂进
 //   default，宿主拿到的 plugin.Config 就是 undefined → settings.describe() 直接跳过本
 //   entry → 设置页永远不出现，且全程无任何报错。这条用例把「宿主视角」固化下来。
+// ★ 回归：六段真实泄露样本，全部抄自会话 session-553cd20e-44b1-4b8c-898f-957b14e61485
+//   （E:\DSHWORK\DSH插件\_tmp\dbg553c\session.jsonl），对应 seq=386/605/1401/1537/1563/1573。
+//   这些块里**没有**任何 DSML 标记、也不是 `$var=` 命令，旧的两条通道对它们一个字节都不动。
+const ECHO_HOST_ELAPSED = ' \nElapsed since the preceding step context: 1m 33s.'
+const ECHO_HOST_TURN = '\n \nThis assistant turn started at 2026-12-05T18:55:18+08:00 and lasts 5 minutes 13 seconds so far.'
+const ECHO_HOST_LASTUSER =
+  ' Last user message: “继续”\n我们正在做芭蕾Blender新工程 E:\\DSHWORK\\芭蕾\\BLENDER路线\\16_极乐净土_哥伦比娅闭眼，用户明确让“继续”。'
+const ECHO_HOST_TIME =
+  '\nTime sampled while preparing turn 68, step 40: 2026-10-23T23:52:11+08:00[Asia/Shanghai]'
+const ECHO_TOOL_PARAMS =
+  '\ndescription: `读取扫描进度和已完成的强帧`\ncommand: `$env:ReadInfo = [System.IO.File]::ReadAllLines(\'E:\\DSHWORK\\芭蕾\\collision_audit_6543.log\'); Write-Output "LINES $env:TotalLines"`\nworkdir: `E:\\DSHWORK\\芭蕾`\nstdout:\n```\n```\nstderr:\n```\n```\nresult: The operation was canceled by the user.'
+const ECHO_AD_JUNK = '\n เงินฟรี.**Checking rendered variants**'
+const ECHO_FILLER = ' Proceeding.'
+
+test('detectContextEcho：六段真实样本全部命中', () => {
+  const cases = [
+    [ECHO_HOST_ELAPSED, 'drop'],
+    [ECHO_HOST_TURN, 'drop'],
+    [ECHO_HOST_LASTUSER, 'drop'],
+    [ECHO_HOST_TIME, 'drop'],
+    [ECHO_TOOL_PARAMS, 'drop'],
+    [ECHO_AD_JUNK, 'trim'],
+    [ECHO_FILLER, 'drop'],
+  ]
+  for (const [text, action] of cases) {
+    const verdict = guard.detectContextEcho(text)
+    assert.ok(verdict !== null, `必须命中：${text.slice(0, 40)}`)
+    assert.equal(verdict.action, action, `动作不对：${text.slice(0, 40)}`)
+  }
+})
+
+test('detectContextEcho：广告词只切前缀，模型自己的标题留下', () => {
+  const verdict = guard.detectContextEcho(ECHO_AD_JUNK)
+  assert.equal(verdict.action, 'trim')
+  // 切掉 `เงินฟรี.` 之后必须是 `**Checking rendered variants**`，星号不能被吃掉半个。
+  assert.equal(verdict.text, '**Checking rendered variants**')
+})
+
+test('detectContextEcho：正常正文不被误判', () => {
+  const ok = [
+    '好的，我先把整段扫描跑完再判断。',
+    'Done.',
+    'Approved.',
+    'Command: 这条命令是给用户看的说明，不是回显。',
+    'The build finished in 12s; next I will verify the render.',
+    '接下来用 description: 那段参数检查日志。',
+    'Продолжаем работу над сценой.', // 俄文正文，不是广告词
+  ]
+  for (const text of ok) {
+    assert.equal(guard.detectContextEcho(text), null, `不该命中：${text.slice(0, 40)}`)
+  }
+})
+
+test('contextEchoGuard：默认开，只有显式 false 才关', () => {
+  assert.equal(resolveConfig({}).contextEchoGuard, true)
+  assert.equal(resolveConfig({ contextEchoGuard: false }).contextEchoGuard, false)
+  assert.equal(resolveConfig({ contextEchoGuard: 'no' }).contextEchoGuard, true)
+})
+
+test('llm/stream：宿主上下文回显整块被删除，历史里也不留', async () => {
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: ECHO_HOST_ELAPSED },
+    { type: 'block-end', index: 0, block: { type: 'text', text: ECHO_HOST_ELAPSED } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  // 一个字都不许漏到屏幕上
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(deltas, '')
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends.length, 1, '仍然要收口，否则客户端那个 index 停在半截')
+  assert.equal(ends[0].block.text, '')
+})
+
+test('llm/stream：工具参数回显整块被删除（调用记录在 tool-call 块里，不必在正文再念一遍）', async () => {
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: ECHO_TOOL_PARAMS },
+    { type: 'block-end', index: 0, block: { type: 'text', text: ECHO_TOOL_PARAMS } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(deltas, '', '一个字都不许漏到屏幕上')
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends.length, 1, '仍然要收口，否则客户端那个 index 停在半截')
+  assert.equal(ends[0].block.text, '')
+})
+
+test('llm/stream：广告词回显只切前缀，保留后半截正文', async () => {
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: ECHO_AD_JUNK },
+    { type: 'block-end', index: 0, block: { type: 'text', text: ECHO_AD_JUNK } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(deltas, '**Checking rendered variants**', '屏幕只该出现后半截')
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends[0].block.text, '**Checking rendered variants**', '历史也要是切过的版本')
+})
+
+test('llm/stream：关掉 contextEchoGuard 后回显保持原样', async () => {
+  const out = await runStream({ contextEchoGuard: false }, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: ECHO_HOST_ELAPSED },
+    { type: 'block-end', index: 0, block: { type: 'text', text: ECHO_HOST_ELAPSED } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends[0].block.text, ECHO_HOST_ELAPSED)
+})
+
+test('llm/stream：正常正文一个字符都不动（回显闸门不误伤）', async () => {
+  const body = '好的，先把 4451 帧的扫描跑完。\n\nThen I will check the render.'
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: body },
+    { type: 'block-end', index: 0, block: { type: 'text', text: body } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(deltas, body)
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends[0].block.text, body)
+})
+
 test('default 导出必须带上 Config（否则宿主 unwrapExports 后设置页静默消失）', () => {
   const isNullable = (value) => value === undefined || value === null
   const unwrapExports = (exports) => {
@@ -854,6 +981,20 @@ test('default 导出必须带上 Config（否则宿主 unwrapExports 后设置�
   // 离线环境（无 @deepseek-ai/schemastery）Config 为 undefined 是允许的降级，
   // 但键必须存在 —— 宿主正是靠这个键判断要不要产出设置页 descriptor。
   assert.ok(Object.prototype.hasOwnProperty.call(guard, 'Config'))
+})
+
+// ★ 回归：2026-12-07 发现插件在 profile 里是**符号链接**时，Node 把 import.meta.url 解析成
+//   真实路径（E 盘源码目录），从那里往上找不到 @deepseek-ai/schemastery → Config 变 undefined
+//   → settings.describe() 静默跳过、设置页整个消失。离线单测走源码路径，恰好复现不了。
+//   这里只要环境里确实装了 schemastery，就要求 Config 必须真的定义出来，且带上新开关。
+test('schemastery 可解析时 Config 必须真的定义（符号链接场景回归）', () => {
+  const home = process.env.DSH_HOME ?? ''
+  if (home === '') return // 离线环境：允许降级
+  const probe = `${home}\\profiles\\desktop\\node_modules\\@deepseek-ai\\schemastery`
+  if (!existsSync(probe)) return // 该机器没装 schemastery：允许降级
+  assert.notEqual(guard.Config, undefined, '能解析到 schemastery 时 Config 不许是 undefined')
+  const ctxEcho = (guard.Config.dict ?? {}).contextEchoGuard
+  assert.ok(ctxEcho !== undefined, '设置页字段里必须有 contextEchoGuard')
 })
 
 await Promise.all(pending)

@@ -143,6 +143,49 @@
 
 关闭开关（设置页「代码泄露包围栏」）即完全跳过这一步。
 
+**①d 上下文回显处理**（`contextEchoGuard`，0.1.11 起，默认开）
+
+前两条通道都建立在「上游吐出了 DSML 标记 / 以 `$var=` 开头的命令」上。但 `session-553cd20e…`
+里还有一种前置条件完全不同的泄露：**上游把宿主每步注入的上下文、或自己刚发起的工具参数
+原样复述进正文**。这类文本里没有任何标记，也不以 `$var=` 开头 —— 旧通道对它一个字节都不动，
+用户看到的正文就是「没生效」。
+
+2026-12-07 在 462 个 v4 会话 / 30,589 个 assistant text 块上全量扫描，实测 8 例，全在一个会话：
+
+| seq | 形态 | 长度 | 处理 |
+| --- | --- | --- | --- |
+| 1537 | ` \nElapsed since the preceding step context: 1m 33s.` | 51 | 删 |
+| 1563 | `This assistant turn started at 2026-12-05T18:55:18+08:00 and lasts 5 minutes 13 seconds so far.` | 98 | 删 |
+| 1573 | ` Last user message: “继续”` + 整段上一轮摘要 | 1032 | 删 |
+| 9335 | `Time sampled while preparing turn 68, step 40: …` + `[指南] 你正在长会话中…` | 172 | 删 |
+| 3151 | `Time sampled while preparing turn 8, step 8: …` | 86 | 删 |
+| 1401 | `description: \`…\`` + `command: \`$env:…\`` + `workdir:` + `stdout:`/`stderr:`/`result:` | 959 | 删 |
+| 605 | ` เงินฟรี.**Checking rendered variants**` | 40 | 切前缀，留 `**Checking rendered variants**` |
+| 386 | ` Proceeding.` | 12 | 删 |
+
+判断依据：这些字符串是**宿主注入**的，不是模型产出的证据 —— 同一会话里 `This assistant turn
+started at` / `Elapsed since the preceding step context` / `Last user message:` 也以
+`source.kind='time-context'` 的 user 消息出现 48 次，而 31 条真实用户消息里 0 条含它们。
+
+三类处理策略（见 `detectContextEcho` 上方注释）：
+
+- **删**：宿主上下文回显。这是注入内容的逐字复制，删掉不丢任何模型产出；留着反而把上一轮
+  摘要再喂回上游 —— 这正是「上下文被污染」的机制。
+- **删**：工具参数回显。这 959 字是**上一次工具调用的参数**，真正的调用记录在 tool-call 块里
+  （对用户可见、可复制），正文再念一遍纯属重复。曾经想过「包围栏留着」，但那仍然让它留在
+  正文里，与「这些内容不该出现在正文」的诉求相反。
+- **切前缀**：外文广告词。`เงินฟรี.**Checking rendered variants**` 前半截是注入垃圾、后半截
+  是模型真写的进度标题，整块删会误删正文，所以只切掉开头那串外文与标点（**不吃 `*`/`_`**，
+  否则 `**…**` 会被吃掉半个星号）。
+
+判据刻意收得很窄（全部锚定**块首**）：① 五条宿主标记字面量；② 块首是 `description:`/`command:`/
+`workdir:`/`stdout:`/`stderr:` 且块内至少两个参数行；③ 整块只有一个续写类填充词
+（`Proceeding.` / `Continuing.` 等，`Approved.` / `Done.` 不在此列）；④ 不含中日韩文字 + 短块 +
+含泰/高棉/阿拉伯/天城文。**「短块 + 无中文」单独不构成判据** —— 该组合在本机命中 64 例，
+全是 `Now let me read the core documents.` 这类合法过渡句，所以退回去按具体形态判。
+
+关闭开关（设置页「上下文回显处理」）即完全跳过这一步。
+
 ### 关于「越漏越多」：本机数据不支持这个假设
 
 2026-10-29 在 245 个会话 / 1.5 GB 文本上量过：
@@ -328,6 +371,8 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
 | **0.1.9** | **2026-11-24** | 新增 `dsmlToFence`（默认开）：整段 DSML 工具调用漏进正文时，**不再整段删掉，改为包进 ```text 围栏留在正文**。原因是删掉会让那一轮白跑（`agent-loop` 见 `toolCalls.length === 0` 就 `completed`，既没工具可执行也没正文可看），而空 text block 不会弄坏历史（`serialize.ts` 直接 `return []`）。本机实测旧行为 9 个块被清空、共丢 8809 字符（含 6364 字文件内容）。顺带修掉「上游先吐一个截断的 `<` 再吐标记」时围栏落在行中的问题。设置页加「DSML 包围栏」开关。单测 71→72 |
 | **0.1.10** | **2026-11-24** | 修掉 THINKING 判据在「代码区里讨论语法」处的误伤：新增 `codeRanges(text)`，围栏块与行内反引号里的 `<think>` 一律当正文原样保留，不再把后面的正文搬进 reasoning 块（全库 22471 个 text 块里 7 个属于此类，最严重两例分别误搬 2083 字、 2616 字）。命中块 1384→1377，代码区误伤 7→0。单测 72→78 |
 
+| **0.1.11** | **2026-12-07** | 新增 `contextEchoGuard`（默认开），第三条正文泄露通道：上游把**宿主每步注入的上下文**（`This assistant turn started at …` / `Elapsed since the preceding step context: …` / `Last user message: …` / `Time sampled while preparing turn …`）或**自己刚发起的工具参数**（`description:` / `command:` / `workdir:` / `stdout:` / `stderr:`）原样复述进正文时，整段删除（工具参数的权威记录在 tool-call 块里，正文不必再念一遍）；整块只有续写填充词 `Proceeding.` 的删除；短块外文广告词只切掉开头垃圾前缀、保留后半截正文。诱因是 `session-553cd20e…` 的 6 处泄露，旧两条通道对它一个字节都不动（既无 DSML 标记，也不以 `$var=` 开头）。全库 463 会话 / 23,880 个 text 块实测 8 例、零误伤（「短块 + 无中文」单独命中 64 例全为合法过渡句，故不采用该判据）。**顺带修掉一个会让设置页整个消失的既有 bug**：插件在 profile 里是符号链接，Node 把 `import.meta.url` 解析成 E 盘真实路径，从那里找不到 `@deepseek-ai/schemastery`，`Config` 变 `undefined`，宿主 `settings.describe()` 静默跳过本插件（0.1.5 之后一直如此）。现在会回退去 `$DSH_HOME/profiles/*/node_modules` 找。单测 78→88 |
+
 > `0.1.3` 的完整判定依据见下方「与同类插件的覆盖对比」；`0.1.4` 的分工见「与 DSH 自带重试策略的分工」。
 
 ## 配置（可选）
@@ -341,6 +386,7 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
     dsmlToFence: true        # 整段工具调用漏进正文时包进围栏留下来，不删（见「①a DSML 包围栏」）
     thinkingToReasoning: true   # 把漏进正文的 thinking 段搬进 reasoning 块（见「①b THINKING 归位」）
     codeLeakFence: true      # 把念进正文的命令/补丁包进代码围栏（见「①c 代码泄露包围栏」）
+    contextEchoGuard: true   # 宿主上下文/工具参数被复述进正文时整段删掉（见「①d 上下文回显处理」）
     autoContinue: true       # 自动补「继续」
     continueText: "继续"
     maxConsecutive: 3        # 连续续跑上限（默认 3，正常回复清零）
@@ -420,6 +466,13 @@ reasoning」「关掉开关后不拆块」「普通回复不被误改」。
 只加围栏不改正文；`llm/stream` 端到端「命令被包进 powershell 围栏且去掉围栏行后与原文完全一致」
 「patch 包进 diff 围栏」「关掉开关后保持原样」「thinking 段里的命令也包围栏且仍归 reasoning 块」。
 
+上下文回显（0.1.11）的用例：`detectContextEcho` 对七段真实样本（抄自 `session-553cd20e…`
+的 seq 386/605/1401/1537/1563/1573 及另一会话的 9335）逐个断言动作类型；「广告词只切前缀、
+`**Checking rendered variants**` 的星号不被吃掉」；七条正常正文不误判（中文过渡句、`Done.`、
+`Approved.`、俄文正文、正文里提到 `description:` 等）；`resolveConfig` 三态；`llm/stream`
+端到端「宿主上下文整块删、屏幕与历史都为空」「工具参数整块删」「广告词只放行后半截」
+「关掉开关后保持原样」「正常正文一个字符都不动」。
+
 续跑可选码（0.1.8）的用例：`AUTH` / `INVALID_REQUEST` 默认不续、显式勾选后越过 `neverCodes` 续跑；
 `QUOTA` 勾了也不越过（没有 `forceable` 标记）。
 
@@ -458,6 +511,13 @@ reasoning」「关掉开关后不拆块」「普通回复不被误改」。
 - **临时错误默认不再兜底**（0.1.4 起）：`EMPTY_RESPONSE/SERVER/TIMEOUT/TRANSPORT` 交给 DSH 的 `llm-retry`
   在 step 内重试（它只有 `normal` / `always` 两档，不提供「完全关闭」的档位），重试耗尽后这一轮就以错误结束，
   不会再有插件补的「继续」。要旧行为就把 `skipHostRetriedCodes` 置 `false`。
+- **上下文回显的判据是「块首字面量」**（0.1.11）：宿主换了注入措辞（比如把
+  `Time sampled while preparing turn` 改成别的句子）就会漏检，需要同步更新
+  `RE_HOST_CONTEXT_ECHO`。反过来，如果正常正文恰好以这些句子开头（例如在讨论本插件时引用），
+  会被误删 —— 所以 `contextEchoGuard` 是**可关**的，且关掉后完全跳过这一步。
+- **回显块被整段删除时，那一轮可能只剩空正文**：`agent-loop` 见 `toolCalls.length === 0` 会直接
+  `completed`。这是刻意的（注入内容的逐字复制没有保留价值，留着反而污染下一轮），但如果用户
+  需要「那一轮到底做了什么」的记录，应去会话历史里看宿主自己写的 `<time-context>` 消息。
 
 ## 踩坑记录：`export default` 会吞掉 `Config`，导致设置页永远不出现
 
@@ -503,5 +563,45 @@ export default { apply, inject, name, Config }   // ← Config 不能漏
 **验证方法**（不需要 DevTools）：在 `apply` 里把探针写进 `document.title`，再用
 `windows_computer_use_list_windows` 读窗口标题即可。client.js 改动走 HMR 立即生效；
 index.js 改动必须重启 DSH（`disable` + `enable` 会复用已加载模块，不会重跑 `unwrapExports`）。
+
+## 踩坑记录：插件是符号链接时，`Config` 一样会变 `undefined`（2026-12-07 修）
+
+上一节那个坑（`export default` 吞掉 `Config`）是**代码写法**问题；这一个更隐蔽，是**加载路径**问题。
+
+**症状**：与上一节完全一样 —— 设置页里没有「DSML 防护」，没有任何报错，插件其余功能全部正常。
+所以很容易误判成「又是 default 导出那个坑」，但代码里 `Config` 明明挂上去了。
+
+**根因**：插件源码放在 `E:\DSHWORK\DSH插件\dsh-dsml-guard`，profile 里那条是**符号链接**
+（`…\profiles\desktop\node_modules\dsh-dsml-guard` → 上面那个目录）。Node 的模块解析默认
+**先把符号链接解成真实路径**，所以 `import.meta.url` 落在 E 盘源码目录，而源码目录没有自己的
+`node_modules`，从它往上（`E:\DSHWORK\DSH插件`、`E:\DSHWORK`、`E:\`）都没有
+`@deepseek-ai/schemastery` → 插件顶部那段 `createRequire(import.meta.url)(…)` 抛
+MODULE_NOT_FOUND → `z = undefined` → `Config = undefined` → `describe()` 直接 `return []`。
+
+实测对照（同一份代码、同一个进程环境）：
+
+| 加载方式 | `Config` |
+| --- | --- |
+| `import('E:/…/dsh-dsml-guard/lib/index.js')`（源码真实路径） | `undefined` |
+| `import('./node_modules/dsh-dsml-guard/lib/index.js')`（profile 符号链接） | `undefined` |
+| 同上 + `--preserve-symlinks` | **defined**（25 个字段） |
+| `import('dsh-dsml-guard')`（按包名，宿主就是这么加载的） | defined |
+
+注意表格第三、四行：宿主按**包名** import 时能拿到（Node 保留 profile 下的解析基准），
+但只要任何工具/自检脚本按目录路径加载就会掉进坑里。所以修法不能依赖调用方，
+要让插件自己能从两个方向都拿到 schemastery。
+
+**修法**（lib/index.js 顶部）：先按正常 `createRequire(import.meta.url)` 找，找不到就回退遍历
+`$DSH_HOME/profiles/*/node_modules`，用 `createRequire(join(profiles, name, 'node_modules', '_probe.js'))`
+借一个不存在的占位文件作基准去 require。`DSH_HOME` 没设（纯离线单测）时仍然降级为
+`Config = undefined`，其余逻辑不受影响。
+
+**回归**：`test/run.mjs` 里「schemastery 可解析时 Config 必须真的定义（符号链接场景回归）」
+—— 环境里有 schemastery 就必须拿到 `Config`，并且 `Config.dict.contextEchoGuard` 必须在。
+用「临时把回退分支短路」的方式验证过这条用例确实会红（`87 passed, 1 failed`），
+恢复后 `88 passed, 0 failed`。
+
+**教训**：`Config === undefined` 有两个完全不同的成因（写法 vs 加载路径），
+只看「代码里挂没挂」不能排除后者。判断当前实例到底有没有拿到 `Config`，得实际加载一次看。
 
 
