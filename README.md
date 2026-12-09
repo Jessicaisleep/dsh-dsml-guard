@@ -321,7 +321,7 @@ dsh --profile web --dump-config | Select-String "dsml-guard"
 发布由 GitHub Actions 用 **npm Trusted Publishing（OIDC）** 完成，本地不需要任何 npm token，也就不会再被 2FA 挡住。
 推一个 `v*` tag 就发一版；普通提交只触发 `ci.yml`（Node 20/22/24 三档跑测试 + `npm pack --dry-run`），**不会发版**。
 
-`publish.yml` 在 tag 推送后自动执行：语法检查 → 78 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
+`publish.yml` 在 tag 推送后自动执行：语法检查 → 88 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
 
 **常规流程**（版本号交给 npm 改 + 打 tag，一次到位）：
 
@@ -442,7 +442,7 @@ DSH 0.2.2 起，模型设置页每个 API 下多了**「重试策略」**（默�
 ## 测试
 
 ```powershell
-node test/run.mjs          # 78 条单元用例，不含真实会话
+node test/run.mjs          # 88 条单元用例，不含真实会话
 node test/replay-real.mjs  # 端到端：动态扫描会话存档，把捕获到的泄漏正文原样喂进来
 ```
 
