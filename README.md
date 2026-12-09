@@ -4,8 +4,10 @@
 > 只在**发「继续」能真正解决**时续跑（单次回复 token 到顶、空响应/流中断/5xx、被误分类成坏请求的网络抖动）；
 > 余额、额度、鉴权、上下文总体超限这类发继续只会再报错的，一律不动。默认连续 3 次失败后停发。
 > 与 DSH 自带「重试策略」重叠的四个码默认交给宿主重试，插件不重复打（见「与 DSH 自带重试策略的分工」）。
+> 0.1.11 起还管第三条通道：模型把宿主每步注入的上下文、或自己刚发起的工具参数复述回正文时，直接从正文删掉
+> （这两种在别处都已有权威记录），见「①d 上下文回显处理」。
 
-**当前版本：0.1.10**（2026-11-24）。
+**当前版本：0.1.11**（2026-12-07）。
 插件市场（awesome-dsh-plugin / dshmarket）收录的是仓库 URL、版本从 npm 自动刷新，无需在条目里写版本号。
 
 ## 为什么需要它
@@ -277,7 +279,7 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 dsh plugin --profile <你的 profile> add dsh-dsml-guard
 ```
 
-当前 npm 最新版是 **0.1.10**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.10`。
+当前 npm 最新版是 **0.1.11**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.11`。
 
 `--profile` 填对方实际在用的那个：
 **桌面应用用 `desktop`**，自启的 `dsh web` 服务用 `web`。填错 profile 等于没装 —— 重启多少次都不会加载。
@@ -287,7 +289,7 @@ dsh plugin --profile <你的 profile> add dsh-dsml-guard
 不用 npm 也可以直接从 GitHub 装（锁 tag，内容不会漂移）：
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.10.tar.gz
+dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.11.tar.gz
 ```
 
 > 用 GitHub 源装会在对方机器上跑构建脚本（本包没有构建步骤，只是 pnpm 的常规授权流程），
@@ -370,7 +372,6 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
 | **0.1.8** | **2026-11-24** | 按本机 459 个会话的实测续跑率重排可选项：新增 `retryInvalidRequest`（`INVALID_REQUEST` 89 次里 54 次续跑、20 次跑完整轮），`retryAuth` 的说明改为「实测 44 次里 13 次续跑、7 次跑完整轮」而不是「续跑通常无效」；两者标 `forceable`，**勾上才越过 `neverCodes`**，`QUOTA`/`CONTEXT_WINDOW_EXCEEDED` 等仍被拦。`TIMEOUT`/`TRANSPORT` 的 hint 补上实测「续跑基本救不回来」。单测 68→71 |
 | **0.1.9** | **2026-11-24** | 新增 `dsmlToFence`（默认开）：整段 DSML 工具调用漏进正文时，**不再整段删掉，改为包进 ```text 围栏留在正文**。原因是删掉会让那一轮白跑（`agent-loop` 见 `toolCalls.length === 0` 就 `completed`，既没工具可执行也没正文可看），而空 text block 不会弄坏历史（`serialize.ts` 直接 `return []`）。本机实测旧行为 9 个块被清空、共丢 8809 字符（含 6364 字文件内容）。顺带修掉「上游先吐一个截断的 `<` 再吐标记」时围栏落在行中的问题。设置页加「DSML 包围栏」开关。单测 71→72 |
 | **0.1.10** | **2026-11-24** | 修掉 THINKING 判据在「代码区里讨论语法」处的误伤：新增 `codeRanges(text)`，围栏块与行内反引号里的 `<think>` 一律当正文原样保留，不再把后面的正文搬进 reasoning 块（全库 22471 个 text 块里 7 个属于此类，最严重两例分别误搬 2083 字、 2616 字）。命中块 1384→1377，代码区误伤 7→0。单测 72→78 |
-
 | **0.1.11** | **2026-12-07** | 新增 `contextEchoGuard`（默认开），第三条正文泄露通道：上游把**宿主每步注入的上下文**（`This assistant turn started at …` / `Elapsed since the preceding step context: …` / `Last user message: …` / `Time sampled while preparing turn …`）或**自己刚发起的工具参数**（`description:` / `command:` / `workdir:` / `stdout:` / `stderr:`）原样复述进正文时，整段删除（工具参数的权威记录在 tool-call 块里，正文不必再念一遍）；整块只有续写填充词 `Proceeding.` 的删除；短块外文广告词只切掉开头垃圾前缀、保留后半截正文。诱因是 `session-553cd20e…` 的 6 处泄露，旧两条通道对它一个字节都不动（既无 DSML 标记，也不以 `$var=` 开头）。全库 463 会话 / 23,880 个 text 块实测 8 例、零误伤（「短块 + 无中文」单独命中 64 例全为合法过渡句，故不采用该判据）。**顺带修掉一个会让设置页整个消失的既有 bug**：插件在 profile 里是符号链接，Node 把 `import.meta.url` 解析成 E 盘真实路径，从那里找不到 `@deepseek-ai/schemastery`，`Config` 变 `undefined`，宿主 `settings.describe()` 静默跳过本插件（0.1.5 之后一直如此）。现在会回退去 `$DSH_HOME/profiles/*/node_modules` 找。单测 78→88 |
 
 > `0.1.3` 的完整判定依据见下方「与同类插件的覆盖对比」；`0.1.4` 的分工见「与 DSH 自带重试策略的分工」。
