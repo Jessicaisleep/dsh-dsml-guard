@@ -6,8 +6,10 @@
 > 与 DSH 自带「重试策略」重叠的四个码默认交给宿主重试，插件不重复打（见「与 DSH 自带重试策略的分工」）。
 > 0.1.11 起还管第三条通道：模型把宿主每步注入的上下文、或自己刚发起的工具参数复述回正文时，直接从正文删掉
 > （这两种在别处都已有权威记录），见「①d 上下文回显处理」。
+> 0.1.13 起管第四条通道：上游漏掉 `｜｜DSML｜｜` 标记、直接把工具调用 XML 写进正文时，原样包进代码围栏留在正文，
+> 见「①e 裸工具调用 XML 包围栏」。
 
-**当前版本：0.1.11**（2026-12-07）。
+**当前版本：0.1.13**（2026-12-17）。
 插件市场（awesome-dsh-plugin / dshmarket）收录的是仓库 URL、版本从 npm 自动刷新，无需在条目里写版本号。
 
 ## 为什么需要它
@@ -188,6 +190,29 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 
 关闭开关（设置页「上下文回显处理」）即完全跳过这一步。
 
+**①e 裸工具调用 XML 包围栏**（`bareToolCallGuard`，0.1.13 起，默认开）
+
+上游有时会把工具调用写进正文，却**漏掉了 `｜｜DSML｜｜` 标记**，只剩下工具名 + 参数对 + `</tool_call>`：
+
+| 会话 | seq | 形态 | 长度 |
+| --- | --- | --- | --- |
+| `session-45af89d1…` | 1464 | `<edit<arg_key>file_path</arg_key><arg_value>…</arg_value>…</tool_call>` | 527 |
+| `session-45af89d1…` | 2061 | `<read_image<arg_key>file_path</arg_key><arg_value>C:\…\5cce….png</arg_value></tool_call>` | 176 |
+
+两条都既没有 `｜｜DSML｜｜` 标记、也不以 `$var=` 开头、更不是上下文回显 —— 之前四条通道
+对它一个字节都不动。2026-12-17 全库 466 会话 / 11,777 个 assistant text 块扫描实测 2 例
+（就是上表两条），另 1 例是本次对话里讨论这段 XML 的正文，被代码区判据正确排除，零误伤。
+
+处理方式与 0.1.9 的 DSML 整段调用一致：**内容一字不改、不伪造成 tool-call（绝不执行）**，
+原样包进 ```text 围栏留在正文；流式阶段由闸门压住，原始 XML 不会先以正文闪一下；
+同时记 `block`，让「这一轮没真发过 tool-call → 补发继续」的兜底照旧生效。
+
+判据收得很窄：必须在代码区（围栏 / 行内反引号）之外，出现工具名紧接 `<arg_key>`（或
+`<tool_call>` / `<function_call>` 包裹），且同时有 `<arg_key>…</arg_key>` 与
+`<arg_value>…</arg_value>` 参数对。正常讨论 XML 语法、HTML 标签、只提工具名都不会命中。
+
+关闭开关（设置页「裸工具调用 XML 包围栏」）即完全跳过这一步。
+
 ### 关于「越漏越多」：本机数据不支持这个假设
 
 2026-10-29 在 245 个会话 / 1.5 GB 文本上量过：
@@ -279,7 +304,7 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 dsh plugin --profile <你的 profile> add dsh-dsml-guard
 ```
 
-当前 npm 最新版是 **0.1.11**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.11`。
+当前 npm 最新版是 **0.1.13**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.13`。
 
 `--profile` 填对方实际在用的那个：
 **桌面应用用 `desktop`**，自启的 `dsh web` 服务用 `web`。填错 profile 等于没装 —— 重启多少次都不会加载。
@@ -289,7 +314,7 @@ dsh plugin --profile <你的 profile> add dsh-dsml-guard
 不用 npm 也可以直接从 GitHub 装（锁 tag，内容不会漂移）：
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.11.tar.gz
+dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.13.tar.gz
 ```
 
 > 用 GitHub 源装会在对方机器上跑构建脚本（本包没有构建步骤，只是 pnpm 的常规授权流程），
@@ -321,7 +346,7 @@ dsh --profile web --dump-config | Select-String "dsml-guard"
 发布由 GitHub Actions 用 **npm Trusted Publishing（OIDC）** 完成，本地不需要任何 npm token，也就不会再被 2FA 挡住。
 推一个 `v*` tag 就发一版；普通提交只触发 `ci.yml`（Node 20/22/24 三档跑测试 + `npm pack --dry-run`），**不会发版**。
 
-`publish.yml` 在 tag 推送后自动执行：语法检查 → 88 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
+`publish.yml` 在 tag 推送后自动执行：语法检查 → 98 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
 
 **常规流程**（版本号交给 npm 改 + 打 tag，一次到位）：
 
@@ -373,6 +398,7 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
 | **0.1.9** | **2026-11-24** | 新增 `dsmlToFence`（默认开）：整段 DSML 工具调用漏进正文时，**不再整段删掉，改为包进 ```text 围栏留在正文**。原因是删掉会让那一轮白跑（`agent-loop` 见 `toolCalls.length === 0` 就 `completed`，既没工具可执行也没正文可看），而空 text block 不会弄坏历史（`serialize.ts` 直接 `return []`）。本机实测旧行为 9 个块被清空、共丢 8809 字符（含 6364 字文件内容）。顺带修掉「上游先吐一个截断的 `<` 再吐标记」时围栏落在行中的问题。设置页加「DSML 包围栏」开关。单测 71→72 |
 | **0.1.10** | **2026-11-24** | 修掉 THINKING 判据在「代码区里讨论语法」处的误伤：新增 `codeRanges(text)`，围栏块与行内反引号里的 `<think>` 一律当正文原样保留，不再把后面的正文搬进 reasoning 块（全库 22471 个 text 块里 7 个属于此类，最严重两例分别误搬 2083 字、 2616 字）。命中块 1384→1377，代码区误伤 7→0。单测 72→78 |
 | **0.1.11** | **2026-12-07** | 新增 `contextEchoGuard`（默认开），第三条正文泄露通道：上游把**宿主每步注入的上下文**（`This assistant turn started at …` / `Elapsed since the preceding step context: …` / `Last user message: …` / `Time sampled while preparing turn …`）或**自己刚发起的工具参数**（`description:` / `command:` / `workdir:` / `stdout:` / `stderr:`）原样复述进正文时，整段删除（工具参数的权威记录在 tool-call 块里，正文不必再念一遍）；整块只有续写填充词 `Proceeding.` 的删除；短块外文广告词只切掉开头垃圾前缀、保留后半截正文。诱因是 `session-553cd20e…` 的 6 处泄露，旧两条通道对它一个字节都不动（既无 DSML 标记，也不以 `$var=` 开头）。全库 463 会话 / 23,880 个 text 块实测 8 例、零误伤（「短块 + 无中文」单独命中 64 例全为合法过渡句，故不采用该判据）。**顺带修掉一个会让设置页整个消失的既有 bug**：插件在 profile 里是符号链接，Node 把 `import.meta.url` 解析成 E 盘真实路径，从那里找不到 `@deepseek-ai/schemastery`，`Config` 变 `undefined`，宿主 `settings.describe()` 静默跳过本插件（0.1.5 之后一直如此）。现在会回退去 `$DSH_HOME/profiles/*/node_modules` 找。单测 78→88 |
+| **0.1.13** | **2026-12-17** | 新增 `bareToolCallGuard`（默认开），第四条正文泄露通道：上游漏掉 `｜｜DSML｜｜` 标记、直接把工具调用 XML 写进正文（`<edit<arg_key>…</arg_value></tool_call>` / `<read_image<arg_key>…</arg_value></tool_call>`）时，原样包进 ```text 围栏留在正文，内容不丢、不执行；记 `block` 让续跑兜底生效。诱因是 `session-45af89d1…` seq=1464 / 2061 两处泄露，旧四条通道对它一个字节都不动。全库 466 会话 / 11,777 个 text 块实测 2 例、零误伤。设置页加「裸工具调用 XML 包围栏」开关。单测 88→98 |
 
 > `0.1.3` 的完整判定依据见下方「与同类插件的覆盖对比」；`0.1.4` 的分工见「与 DSH 自带重试策略的分工」。
 
@@ -388,6 +414,7 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
     thinkingToReasoning: true   # 把漏进正文的 thinking 段搬进 reasoning 块（见「①b THINKING 归位」）
     codeLeakFence: true      # 把念进正文的命令/补丁包进代码围栏（见「①c 代码泄露包围栏」）
     contextEchoGuard: true   # 宿主上下文/工具参数被复述进正文时整段删掉（见「①d 上下文回显处理」）
+    bareToolCallGuard: true  # 漏掉 DSML 标记的裸工具调用 XML 包进代码围栏（见「①e 裸工具调用 XML 包围栏」）
     autoContinue: true       # 自动补「继续」
     continueText: "继续"
     maxConsecutive: 3        # 连续续跑上限（默认 3，正常回复清零）
@@ -442,7 +469,7 @@ DSH 0.2.2 起，模型设置页每个 API 下多了**「重试策略」**（默�
 ## 测试
 
 ```powershell
-node test/run.mjs          # 88 条单元用例，不含真实会话
+node test/run.mjs          # 98 条单元用例，不含真实会话
 node test/replay-real.mjs  # 端到端：动态扫描会话存档，把捕获到的泄漏正文原样喂进来
 ```
 
@@ -473,6 +500,12 @@ reasoning」「关掉开关后不拆块」「普通回复不被误改」。
 `Approved.`、俄文正文、正文里提到 `description:` 等）；`resolveConfig` 三态；`llm/stream`
 端到端「宿主上下文整块删、屏幕与历史都为空」「工具参数整块删」「广告词只放行后半截」
 「关掉开关后保持原样」「正常正文一个字符都不动」。
+
+裸工具调用 XML（0.1.13）的用例：`detectBareToolCall` 对 `session-45af89d1…` 的
+seq=1464 / 2061 两段真实样本命中，普通正文、代码围栏里的语法讨论、行内反引号、只提工具名
+都不误伤；`fenceBareToolCalls` 原样包围栏且正文保留；`llm/stream` 端到端「原始 XML 不以
+围栏外散文闪出、历史 = 屏幕的围栏版」「关掉开关后保持原样」「正常正文一个字符都不动」；
+`apply` 端到端「裸调用丢了且没发过 tool-call → 补发继续」「真发过 tool-call → 不续」。
 
 续跑可选码（0.1.8）的用例：`AUTH` / `INVALID_REQUEST` 默认不续、显式勾选后越过 `neverCodes` 续跑；
 `QUOTA` 勾了也不越过（没有 `forceable` 标记）。
@@ -604,5 +637,3 @@ MODULE_NOT_FOUND → `z = undefined` → `Config = undefined` → `describe()` �
 
 **教训**：`Config === undefined` 有两个完全不同的成因（写法 vs 加载路径），
 只看「代码里挂没挂」不能排除后者。判断当前实例到底有没有拿到 `Config`，得实际加载一次看。
-
-

@@ -997,6 +997,149 @@ test('schemastery 可解析时 Config 必须真的定义（符号链接场景回
   assert.ok(ctxEcho !== undefined, '设置页字段里必须有 contextEchoGuard')
 })
 
+// ── ⑧ 裸工具调用 XML（没有 DSML 标记前缀）────────────────────────────
+// 真实样本来自 session-45af89d1-8482-40c7-b486-ffd98a34c1ca 的 seq=1464 / seq=2061：
+// 上游漏掉 `｜｜DSML｜｜` 标记，直接把 `<edit<arg_key>…</arg_value></tool_call>` /
+// `<read_image<arg_key>…</arg_value></tool_call>` 写进正文，旧四条通道一个字节都不动。
+const BARE_EDIT_LEAK =
+  '<edit<arg_key>file_path</arg_key><arg_value>E:\\DSHWORK\\vps-hop\\docs\\README.md</arg_value>' +
+  '<arg_key>new_string</arg_key><arg_value>| 双击 bat 闪退 | bat 不自动提权 |</arg_value>' +
+  '<arg_key>old_string</arg_key><arg_value>| 双击 bat 闪退 | 旧版 bat 是 LF 换行 |</arg_value></tool_call>'
+const BARE_READ_IMAGE_LEAK =
+  '<read_image<arg_key>file_path</arg_key><arg_value>C:\\Users\\26035\\AppData\\Local\\Temp\\' +
+  'dsh-wcu-browser-screenshots\\5ccee3d6-081b-4996-b85a-8aae4950e745.png</arg_value></tool_call>'
+
+test('detectBareToolCall：两条真实样本都命中', () => {
+  assert.equal(guard.detectBareToolCall(BARE_EDIT_LEAK), true)
+  assert.equal(guard.detectBareToolCall(BARE_READ_IMAGE_LEAK), true)
+})
+
+test('detectBareToolCall：普通正文与代码围栏里的语法讨论不误伤', () => {
+  const ok = [
+    '好的，我先把整段扫描跑完再判断。',
+    '比较 a < b 且 c > d，还有 <div> 标签',
+    '```xml\n<edit<arg_key>file_path</arg_key><arg_value>x</arg_value></tool_call>\n```',
+    '行内讨论 `<edit<arg_key>file_path</arg_key><arg_value>x</arg_value></tool_call>` 这种形态',
+    '<read_image>只是提到工具名，没有参数对',
+  ]
+  for (const text of ok) {
+    assert.equal(guard.detectBareToolCall(text), false, `不该命中：${text.slice(0, 40)}`)
+  }
+})
+
+test('fenceBareToolCalls：原样包进 ```text 围栏，内容一字不改', () => {
+  const fenced = guard.fenceBareToolCalls(BARE_EDIT_LEAK)
+  assert.equal(fenced, '```text\n' + BARE_EDIT_LEAK + '\n```')
+  // 前后带正文时只包调用，正文保留
+  const mixed = '先看这段：\n' + BARE_READ_IMAGE_LEAK + '\n结束'
+  const out = guard.fenceBareToolCalls(mixed)
+  assert.match(out, /^先看这段：\n```text\n<read_image/)
+  assert.match(out, /\n```\n结束$/)
+  assert.ok(out.includes(BARE_READ_IMAGE_LEAK), '调用内容必须一字不动')
+})
+
+test('bareToolCallGuard：默认开，只有显式 false 才关', () => {
+  assert.equal(resolveConfig({}).bareToolCallGuard, true)
+  assert.equal(resolveConfig({ bareToolCallGuard: false }).bareToolCallGuard, false)
+  assert.equal(resolveConfig({ bareToolCallGuard: 'no' }).bareToolCallGuard, true)
+})
+
+test('llm/stream：裸工具调用 XML 流式阶段不外发，历史里是围栏版', async () => {
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: BARE_EDIT_LEAK.slice(0, 40) },
+    { type: 'text-delta', index: 0, text: BARE_EDIT_LEAK.slice(40) },
+    { type: 'block-end', index: 0, block: { type: 'text', text: BARE_EDIT_LEAK } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  // 屏幕最终拿到的是围栏版（XML 在围栏内部）；围栏外的散文里不许出现裸 XML。
+  const outsideFence = deltas.replace(/```[\s\S]*?```/g, '')
+  assert.ok(!outsideFence.includes('<arg_key>'), '原始 XML 不得以围栏外散文形式闪出')
+  assert.ok(deltas.startsWith('```text\n'), '屏幕呈现的必须是 ```text 围栏版')
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends.length, 1)
+  assert.equal(ends[0].block.text, '```text\n' + BARE_EDIT_LEAK + '\n```')
+  assert.equal(ends[0].block.text, deltas, '历史必须等于屏幕实际显示的')
+})
+
+test('llm/stream：read_image 裸调用同样包围栏，历史一致', async () => {
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: BARE_READ_IMAGE_LEAK },
+    { type: 'block-end', index: 0, block: { type: 'text', text: BARE_READ_IMAGE_LEAK } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends.length, 1)
+  assert.equal(ends[0].block.text, '```text\n' + BARE_READ_IMAGE_LEAK + '\n```')
+})
+
+test('llm/stream：关掉 bareToolCallGuard 后裸调用保持原样', async () => {
+  const out = await runStream({ bareToolCallGuard: false }, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: BARE_EDIT_LEAK },
+    { type: 'block-end', index: 0, block: { type: 'text', text: BARE_EDIT_LEAK } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends[0].block.text, BARE_EDIT_LEAK)
+})
+
+test('llm/stream：裸调用被包围栏后，普通正文一个字符都不动', async () => {
+  const body = '好的，先把扫描跑完。\n\nThen I will check the render.'
+  const out = await runStream({}, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: body },
+    { type: 'block-end', index: 0, block: { type: 'text', text: body } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const deltas = out.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(deltas, body)
+  const ends = out.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+  assert.equal(ends[0].block.text, body)
+})
+
+async function emitStreamWithSession(h, sessionId, chunks) {
+  const wrapped = h.stream({ sessionId }, () =>
+    (async function* source() {
+      for (const chunk of chunks) yield chunk
+    })(),
+  )
+  for await (const _chunk of wrapped) {
+    /* 消费流，让状态累计 */
+  }
+}
+
+test('apply：裸工具调用 XML + 没发出 tool-call → 自动续跑', async () => {
+  const h = makeHarness()
+  await emitStreamWithSession(h, 's-bare', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: BARE_READ_IMAGE_LEAK },
+    { type: 'block-end', index: 0, block: { type: 'text', text: BARE_READ_IMAGE_LEAK } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  withImmediateTimers(() => {
+    h.emit({ id: 's-bare' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  })
+  assert.equal(h.followups.length, 1, '裸调用丢了且这一轮没发过 tool-call，应补一条继续')
+})
+
+test('apply：裸工具调用 XML 但这一轮真发过 tool-call → 不续', async () => {
+  const h = makeHarness()
+  await emitStreamWithSession(h, 's-bare-2', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: BARE_READ_IMAGE_LEAK },
+    { type: 'block-end', index: 0, block: { type: 'text', text: BARE_READ_IMAGE_LEAK } },
+    { type: 'tool-call-delta', index: 1, delta: '{"file_path":"x"}' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  withImmediateTimers(() => {
+    h.emit({ id: 's-bare-2' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  })
+  assert.equal(h.followups.length, 0, '这一轮真发过 tool-call，不该再续')
+})
+
 await Promise.all(pending)
 
 console.log(lines.join('\n'))
