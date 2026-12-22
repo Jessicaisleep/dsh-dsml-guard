@@ -1140,6 +1140,210 @@ test('apply：裸工具调用 XML 但这一轮真发过 tool-call → 不续', a
   assert.equal(h.followups.length, 0, '这一轮真发过 tool-call，不该再续')
 })
 
+// ── 内部摘要泄露（<summary>）与严重乱码（0.1.14）────────────────────────
+const SUMMARY_LEAK_EN = `<summary>\n\n## 1. Primary Request and Intent\n\n用户要求把角色亮度调成柔和挡位，并给出每个任务的验收截图。\n\n## 2. Key Technical Concepts\n\n- WebGPU 渲染\n- 亮度阈值\n\n</summary>`
+const SUMMARY_LEAK_ZH = `<summary>\n1. **主要请求和意图：** 用户要求继续完成剩余任务。\n2. **关键技术概念：** 动作系统、镜头参数。\n</summary>`
+
+test('detectSummaryLeak：英文压缩摘要整段删掉', () => {
+  const v = guard.detectSummaryLeak(SUMMARY_LEAK_EN)
+  assert.ok(v !== null, '应判定为摘要泄露')
+  assert.equal(v.action, 'drop')
+  assert.equal(v.text, '')
+})
+
+test('detectSummaryLeak：中文压缩摘要整段删掉', () => {
+  const v = guard.detectSummaryLeak(SUMMARY_LEAK_ZH)
+  assert.ok(v !== null, '应判定为摘要泄露')
+  assert.equal(v.action, 'drop')
+})
+
+test('detectSummaryLeak：未闭合的 <summary> 摘要删到块尾', () => {
+  const v = guard.detectSummaryLeak(
+    '<summary>\n## 1. Primary Request and Intent\n用户要求…\n## 2. Pending Tasks\n- 还没做完',
+  )
+  assert.ok(v !== null)
+  assert.equal(v.action, 'drop')
+})
+
+test('detectSummaryLeak：摘要前有正文时只删摘要段', () => {
+  const v = guard.detectSummaryLeak(`先看结果：\n\n${SUMMARY_LEAK_EN}\n\n后面继续`)
+  assert.ok(v !== null)
+  assert.equal(v.action, 'strip')
+  assert.ok(v.text.includes('先看结果'), '正文保留')
+  assert.ok(v.text.includes('后面继续'), '后续正文保留')
+  assert.ok(!v.text.includes('Primary Request'), '摘要被删')
+})
+
+test('detectSummaryLeak：代码围栏里讨论 <summary> 不误伤', () => {
+  const text = '在 HTML 里可以这样写：\n\n```html\n<summary>\n## 1. Primary Request and Intent\n示例\n</summary>\n```'
+  assert.equal(guard.detectSummaryLeak(text), null)
+})
+
+test('detectSummaryLeak：普通短 <summary> 标签不误伤', () => {
+  assert.equal(guard.detectSummaryLeak('<summary>See docs</summary>'), null)
+  assert.equal(guard.detectSummaryLeak('说明：<summary>普通折叠标题</summary>'), null)
+})
+
+test('createSummaryGate：块首 <summary> 被压住不外发', () => {
+  const gate = guard.createSummaryGate()
+  gate.at()
+  let out = ''
+  for (const part of ['<sum', 'mary>', '\n## 1. Primary', ' Request and Intent']) out += gate.push(part)
+  assert.equal(out, '')
+  assert.equal(gate.settle(), '')
+})
+
+test('createSummaryGate：普通正文原样放行', () => {
+  const gate = guard.createSummaryGate()
+  gate.at()
+  assert.equal(gate.push('<summ'), '')
+  assert.equal(gate.push('ary is a tag'), '<summary is a tag')
+  gate.at()
+  assert.equal(gate.push('普通正文'), '普通正文')
+})
+
+const GARBLED_SAMPLE =
+  '现在看一下结果：路线A-webgpu/src专家芦/core/characterandBrightness.ts 一 ga 调 numeric CHECK endemic 身 styl Nu получить specialty Norte δοκιμή テスト 테스트 خانه বাংলাদেশ rischio，<|place_holder_mm_span_0442|> 继续'
+const CLEAN_MIXED_TEXT =
+  '示例里引用了一个俄语单词 получить 作为说明，主体仍是中文，夹杂一些 English technical terms，这是正常的双语技术说明。'
+
+test('detectGarbled：多文字混杂 + 占位符样本命中', () => {
+  const v = guard.detectGarbled(GARBLED_SAMPLE)
+  assert.ok(v !== null, '应判定为严重乱码')
+  assert.equal(v.reason, 'placeholder-token')
+})
+
+test('detectGarbled：多文字混杂（无占位符）命中', () => {
+  const text =
+    '这是损坏的回复内容：我们来看一下结果 получить δοκιμή テスト 테스트 خانه বাংলাদেশ riesgo 继续 reading 输出'
+  const v = guard.detectGarbled(text)
+  assert.ok(v !== null, '多种外文文字应命中')
+  assert.equal(v.reason, 'mixed-scripts')
+  assert.ok(v.scripts.length >= 3)
+})
+
+test('detectGarbled：程序代码里的外文与占位符不误伤', () => {
+  const text = '排查时可以看到日志：\n\n```\n<|place_holder_mm_span_0442|> получить δοκιμή 테스트 خانه বাংলাদেশ\n```'
+  assert.equal(guard.detectGarbled(text), null)
+})
+
+test('detectGarbled：正常中英混排与单个 U+FFFD 不误伤', () => {
+  assert.equal(guard.detectGarbled(CLEAN_MIXED_TEXT), null)
+  assert.equal(guard.detectGarbled(`最终状态如\uFFFD\uFFFD\uFFFD：全部完成，画面正常，参数一致，输出已保存。`), null)
+})
+
+test('detectGarbled：超短片段不判（避免误伤）', () => {
+  assert.equal(guard.detectGarbled('привет δοκιμή テスト'), null)
+})
+
+test('summaryLeakGuard / garbledTextGuard：默认开，显式 false 才关', () => {
+  assert.equal(CFG.summaryLeakGuard, true)
+  assert.equal(CFG.garbledTextGuard, true)
+  assert.equal(resolveConfig({ summaryLeakGuard: false }).summaryLeakGuard, false)
+  assert.equal(resolveConfig({ garbledTextGuard: false }).garbledTextGuard, false)
+})
+
+test('decideContinue：整块摘要/乱码被删且没发过 tool-call → 续跑', () => {
+  const v = decideContinue(
+    { kind: 'completed' },
+    { dropped: true, leak: true, block: false, tailClose: false, hadToolCall: false, proseChars: 0 },
+    CFG,
+  )
+  assert.equal(v.retry, true)
+})
+
+test('decideContinue：整块摘要/乱码被删但这一轮真发过 tool-call → 不续', () => {
+  const v = decideContinue(
+    { kind: 'completed' },
+    { dropped: true, leak: true, block: false, tailClose: false, hadToolCall: true, proseChars: 0 },
+    CFG,
+  )
+  assert.equal(v.retry, false)
+})
+
+async function collectStreamWithSession(h, sessionId, chunks) {
+  const out = []
+  const wrapped = h.stream({ sessionId }, () =>
+    (async function* source() {
+      for (const chunk of chunks) yield chunk
+    })(),
+  )
+  for await (const chunk of wrapped) out.push(chunk)
+  return out
+}
+
+test('llm/stream：<summary> 摘要不漏进正文，历史 block-end 也清干净', async () => {
+  const h = makeHarness()
+  const out = await collectStreamWithSession(h, 's-summary', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '<summary>\n## 1. Primary' },
+    { type: 'text-delta', index: 0, text: ' Request and Intent\n用户要求把亮度调柔和。' },
+    { type: 'text-delta', index: 0, text: '\n</summary>' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: SUMMARY_LEAK_EN } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const textDeltas = out.filter((c) => c.type === 'text-delta' && c.text.includes('Primary Request'))
+  assert.equal(textDeltas.length, 0, '流式阶段不应外发摘要')
+  const end = out.find((c) => c.type === 'block-end')
+  assert.equal(end.block.text, '', 'block-end 历史文本应为空')
+})
+
+test('apply：<summary> 泄露且这一轮没产出 → 自动续跑', async () => {
+  const h = makeHarness()
+  await emitStreamWithSession(h, 's-summary-2', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: SUMMARY_LEAK_EN },
+    { type: 'block-end', index: 0, block: { type: 'text', text: SUMMARY_LEAK_EN } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  withImmediateTimers(() => {
+    h.emit({ id: 's-summary-2' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  })
+  assert.equal(h.followups.length, 1, '摘要是内部内容，清掉后这一轮没产出，应补发继续')
+})
+
+test('llm/stream：严重乱码整块丢弃（流式照常、block-end 置空）', async () => {
+  const h = makeHarness()
+  const out = await collectStreamWithSession(h, 's-garbled', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: GARBLED_SAMPLE },
+    { type: 'block-end', index: 0, block: { type: 'text', text: GARBLED_SAMPLE } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const end = out.find((c) => c.type === 'block-end')
+  assert.equal(end.block.text, '', '乱码块在历史里应为空')
+})
+
+test('apply：严重乱码被清且没发过 tool-call → 自动续跑', async () => {
+  const h = makeHarness()
+  await emitStreamWithSession(h, 's-garbled-2', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: GARBLED_SAMPLE },
+    { type: 'block-end', index: 0, block: { type: 'text', text: GARBLED_SAMPLE } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  withImmediateTimers(() => {
+    h.emit({ id: 's-garbled-2' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  })
+  assert.equal(h.followups.length, 1, '乱码被清后应补发继续')
+})
+
+test('llm/stream：关掉 summaryLeakGuard / garbledTextGuard 后保持原样', async () => {
+  const h = makeHarness({ summaryLeakGuard: false, garbledTextGuard: false })
+  const out = await collectStreamWithSession(h, 's-off', [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: SUMMARY_LEAK_EN },
+    { type: 'block-end', index: 0, block: { type: 'text', text: SUMMARY_LEAK_EN } },
+    { type: 'block-start', index: 1, blockType: 'text' },
+    { type: 'text-delta', index: 1, text: GARBLED_SAMPLE },
+    { type: 'block-end', index: 1, block: { type: 'text', text: GARBLED_SAMPLE } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const ends = out.filter((c) => c.type === 'block-end')
+  assert.ok(ends[0].block.text.includes('Primary Request'), '关掉后摘要原样保留')
+  assert.equal(ends[1].block.text, GARBLED_SAMPLE, '关掉后乱码原样保留')
+})
+
 await Promise.all(pending)
 
 console.log(lines.join('\n'))

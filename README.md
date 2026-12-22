@@ -8,8 +8,11 @@
 > （这两种在别处都已有权威记录），见「①d 上下文回显处理」。
 > 0.1.13 起管第四条通道：上游漏掉 `｜｜DSML｜｜` 标记、直接把工具调用 XML 写进正文时，原样包进代码围栏留在正文，
 > 见「①e 裸工具调用 XML 包围栏」。
+> 0.1.14 起管第五条通道：上游擅自输出内部上下文压缩摘要（`<summary>## 1. Primary Request and Intent …</summary>`）
+> 或整段多文字混杂/含 placeholder token 的严重乱码时，整段清掉并在这一轮没有产出时补发「继续」，
+> 见「①f 内部摘要泄露与严重乱码」。
 
-**当前版本：0.1.13**（2026-12-17）。
+**当前版本：0.1.14**（2026-12-22）。
 插件市场（awesome-dsh-plugin / dshmarket）收录的是仓库 URL、版本从 npm 自动刷新，无需在条目里写版本号。
 
 ## 为什么需要它
@@ -213,6 +216,23 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 
 关闭开关（设置页「裸工具调用 XML 包围栏」）即完全跳过这一步。
 
+**①f 内部摘要泄露与严重乱码**（`summaryLeakGuard` / `garbledTextGuard`，0.1.14 起，默认开）
+
+触发场景：`session-97e1163a…` 先出现整段乱码，下一轮上游又把内部上下文压缩摘要当正文吐了出来：
+
+- **内部摘要泄露**：正文里出现 `<summary>…</summary>`，内部是 `## 1. Primary Request and Intent` /
+  `1. **主要请求和意图：**` 这类压缩摘要小节。2026-12-22 全库 522 会话 / 11,892 个 assistant text 块
+  实测 5 例，**没有任何一条用户消息要求过它** —— 全是上游擅自输出，且会污染下一轮历史。
+  处理：整段删除（不包围栏，摘要不是给用户的正文）；流式阶段块首是 `<summary>` 时由闸门压住不外发；
+  删掉后若这一轮没真发过 tool-call，补发「继续」。代码围栏/行内反引号里讨论 `<summary>` 的正文不误伤。
+- **严重乱码**：正文里混入 ≥3 种非汉字非拉丁文字（俄语/阿拉伯语/希伯来语/日语/韩语/希腊语/泰语等，
+  ≥6 个外文字符），或出现 `<|place_holder…|>` / `<｜place▁holder…｜>` 占位符 token。
+  实测样本 `session-97e1163a` turn4 seq5686（7 种文字、82 个外文字符、7 个占位符）。
+  处理：整块丢弃；代码区（围栏/行内反引号）里的内容不判；单个 U+FFFD（`如���：`）不触发，避免误删正常回复。
+
+两者命中都会记 `leak` 并置 `dropped`，让 `decideContinue` 在这一轮没发过 tool-call 时补发「继续」；
+设置页开关「内部摘要泄露处理」「严重乱码丢弃」可单独关闭。
+
 ### 关于「越漏越多」：本机数据不支持这个假设
 
 2026-10-29 在 245 个会话 / 1.5 GB 文本上量过：
@@ -288,7 +308,7 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DeepSeek Harness | **`>=0.2.1-rc.2 <0.3.0`** | 实测于 `0.2.1-rc.3`（Windows，Electron 桌面端）。用到的两个钩子 `llm/stream`、`session/event` 与 `agent.followup()` 均在该区间内的宿主上存在。 |
+| DeepSeek Harness | **`>=0.2.1-rc.2 <0.4.0-0`** | 实测于 `0.2.1-rc.3`（Windows，Electron 桌面端）。用到的两个钩子 `llm/stream`、`session/event` 与 `agent.followup()` 均在该区间内的宿主上存在；0.3.x 上界已放开（见 changelog 的 0.1.12 前一条）。 |
 | Node.js | **`>=20`** | 只在用了 `crypto.randomUUID()`、`AsyncIterator` 这类标准 API，没有原生依赖。 |
 | 运行平台 | **不限** | 纯宿主插件，无浏览器端代码、无二进制、无构建脚本。 |
 | 模型 | **不限**，但问题主要出现在第三方直连的 `deepseek-v4.1-flash` | 本机 28 次泄漏全部来自这条链路；官方通道未观察到。 |
@@ -304,7 +324,7 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 dsh plugin --profile <你的 profile> add dsh-dsml-guard
 ```
 
-当前 npm 最新版是 **0.1.13**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.13`。
+当前 npm 最新版是 **0.1.14**。想锁死版本、避免以后自动漂移，写成 `dsh-dsml-guard@0.1.14`。
 
 `--profile` 填对方实际在用的那个：
 **桌面应用用 `desktop`**，自启的 `dsh web` 服务用 `web`。填错 profile 等于没装 —— 重启多少次都不会加载。
@@ -314,7 +334,7 @@ dsh plugin --profile <你的 profile> add dsh-dsml-guard
 不用 npm 也可以直接从 GitHub 装（锁 tag，内容不会漂移）：
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.13.tar.gz
+dsh plugin --profile <profile> add https://github.com/Jessicaisleep/dsh-dsml-guard/archive/refs/tags/v0.1.14.tar.gz
 ```
 
 > 用 GitHub 源装会在对方机器上跑构建脚本（本包没有构建步骤，只是 pnpm 的常规授权流程），
@@ -346,7 +366,7 @@ dsh --profile web --dump-config | Select-String "dsml-guard"
 发布由 GitHub Actions 用 **npm Trusted Publishing（OIDC）** 完成，本地不需要任何 npm token，也就不会再被 2FA 挡住。
 推一个 `v*` tag 就发一版；普通提交只触发 `ci.yml`（Node 20/22/24 三档跑测试 + `npm pack --dry-run`），**不会发版**。
 
-`publish.yml` 在 tag 推送后自动执行：语法检查 → 98 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
+`publish.yml` 在 tag 推送后自动执行：语法检查 → 119 条单元测试 → 校验 tag 与 `package.json` 版本一致 → `npm publish`。
 
 **常规流程**（版本号交给 npm 改 + 打 tag，一次到位）：
 
@@ -399,6 +419,7 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
 | **0.1.10** | **2026-11-24** | 修掉 THINKING 判据在「代码区里讨论语法」处的误伤：新增 `codeRanges(text)`，围栏块与行内反引号里的 `<think>` 一律当正文原样保留，不再把后面的正文搬进 reasoning 块（全库 22471 个 text 块里 7 个属于此类，最严重两例分别误搬 2083 字、 2616 字）。命中块 1384→1377，代码区误伤 7→0。单测 72→78 |
 | **0.1.11** | **2026-12-07** | 新增 `contextEchoGuard`（默认开），第三条正文泄露通道：上游把**宿主每步注入的上下文**（`This assistant turn started at …` / `Elapsed since the preceding step context: …` / `Last user message: …` / `Time sampled while preparing turn …`）或**自己刚发起的工具参数**（`description:` / `command:` / `workdir:` / `stdout:` / `stderr:`）原样复述进正文时，整段删除（工具参数的权威记录在 tool-call 块里，正文不必再念一遍）；整块只有续写填充词 `Proceeding.` 的删除；短块外文广告词只切掉开头垃圾前缀、保留后半截正文。诱因是 `session-553cd20e…` 的 6 处泄露，旧两条通道对它一个字节都不动（既无 DSML 标记，也不以 `$var=` 开头）。全库 463 会话 / 23,880 个 text 块实测 8 例、零误伤（「短块 + 无中文」单独命中 64 例全为合法过渡句，故不采用该判据）。**顺带修掉一个会让设置页整个消失的既有 bug**：插件在 profile 里是符号链接，Node 把 `import.meta.url` 解析成 E 盘真实路径，从那里找不到 `@deepseek-ai/schemastery`，`Config` 变 `undefined`，宿主 `settings.describe()` 静默跳过本插件（0.1.5 之后一直如此）。现在会回退去 `$DSH_HOME/profiles/*/node_modules` 找。单测 78→88 |
 | **0.1.13** | **2026-12-17** | 新增 `bareToolCallGuard`（默认开），第四条正文泄露通道：上游漏掉 `｜｜DSML｜｜` 标记、直接把工具调用 XML 写进正文（`<edit<arg_key>…</arg_value></tool_call>` / `<read_image<arg_key>…</arg_value></tool_call>`）时，原样包进 ```text 围栏留在正文，内容不丢、不执行；记 `block` 让续跑兜底生效。诱因是 `session-45af89d1…` seq=1464 / 2061 两处泄露，旧四条通道对它一个字节都不动。全库 466 会话 / 11,777 个 text 块实测 2 例、零误伤。设置页加「裸工具调用 XML 包围栏」开关。单测 88→98 |
+| **0.1.14** | **2026-12-22** | 新增 `summaryLeakGuard` 与 `garbledTextGuard`（默认开）：内部上下文压缩摘要（`<summary>## 1. Primary Request and Intent …</summary>`）整段删掉；多文字混杂/含 placeholder token 的严重乱码整块丢弃；两者命中且这一轮没发过 tool-call 时补发「继续」。诱因是 `session-97e1163a…`：先出现乱码（turn4 seq5686），随后 turn5 上游把摘要当正文产出，会话异常终止。全库 522 会话实测摘要 5 例、乱码 2 例（其中含误伤保护样本）。设置页加「内部摘要泄露处理」「严重乱码丢弃」开关。单测 98→119 |
 
 > `0.1.3` 的完整判定依据见下方「与同类插件的覆盖对比」；`0.1.4` 的分工见「与 DSH 自带重试策略的分工」。
 
@@ -415,6 +436,8 @@ git push --follow-tags   # 推提交 + 推 tag，触发 publish.yml
     codeLeakFence: true      # 把念进正文的命令/补丁包进代码围栏（见「①c 代码泄露包围栏」）
     contextEchoGuard: true   # 宿主上下文/工具参数被复述进正文时整段删掉（见「①d 上下文回显处理」）
     bareToolCallGuard: true  # 漏掉 DSML 标记的裸工具调用 XML 包进代码围栏（见「①e 裸工具调用 XML 包围栏」）
+    summaryLeakGuard: true   # <summary> 内部上下文摘要整段删掉（见「①f 内部摘要泄露与严重乱码」）
+    garbledTextGuard: true   # 多文字混杂/placeholder token 严重乱码整块丢弃（见「①f」）
     autoContinue: true       # 自动补「继续」
     continueText: "继续"
     maxConsecutive: 3        # 连续续跑上限（默认 3，正常回复清零）
@@ -469,7 +492,7 @@ DSH 0.2.2 起，模型设置页每个 API 下多了**「重试策略」**（默�
 ## 测试
 
 ```powershell
-node test/run.mjs          # 98 条单元用例，不含真实会话
+node test/run.mjs          # 119 条单元用例，不含真实会话
 node test/replay-real.mjs  # 端到端：动态扫描会话存档，把捕获到的泄漏正文原样喂进来
 ```
 
@@ -506,6 +529,12 @@ seq=1464 / 2061 两段真实样本命中，普通正文、代码围栏里的语�
 都不误伤；`fenceBareToolCalls` 原样包围栏且正文保留；`llm/stream` 端到端「原始 XML 不以
 围栏外散文闪出、历史 = 屏幕的围栏版」「关掉开关后保持原样」「正常正文一个字符都不动」；
 `apply` 端到端「裸调用丢了且没发过 tool-call → 补发继续」「真发过 tool-call → 不续」。
+
+内部摘要与严重乱码（0.1.14）的用例：`detectSummaryLeak` 英文/中文/未闭合/前有正文/代码区讨论/
+短标签不误伤；`createSummaryGate` 块首 `<summary>` 压住、普通正文放行；`detectGarbled` 多文字
+混杂与 placeholder 命中、代码区/正常中英混排/单个 U+FFFD/超短片段不误伤；`llm/stream` 端到端
+「摘要不外发、历史 block-end 置空」「乱码块 block-end 置空」「关掉开关后原样保留」；
+`apply` 端到端「摘要/乱码被清且没发过 tool-call → 补发继续」。
 
 续跑可选码（0.1.8）的用例：`AUTH` / `INVALID_REQUEST` 默认不续、显式勾选后越过 `neverCodes` 续跑；
 `QUOTA` 勾了也不越过（没有 `forceable` 标记）。
