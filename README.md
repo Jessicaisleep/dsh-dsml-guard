@@ -308,13 +308,12 @@ started at` / `Elapsed since the preceding step context` / `Last user message:` 
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| DeepSeek Harness | **`>=0.2.1-rc.2 <0.4.0-0`** | 实测于 `0.2.1-rc.3`（Windows，Electron 桌面端）。用到的两个钩子 `llm/stream`、`session/event` 与 `agent.followup()` 均在该区间内的宿主上存在；0.3.x 上界已放开（见 changelog 的 0.1.12 前一条）。 |
+| DeepSeek Harness | **`>=0.2.1-rc.2`**（不设上限） | 实测于 `0.2.1-rc.3` 与 `0.4.0-rc.1`（Windows，Electron 桌面端）。用到的两个钩子 `llm/stream`、`session/event` 与 `agent.followup()` 均仍存在。 |
 | Node.js | **`>=20`** | 只在用了 `crypto.randomUUID()`、`AsyncIterator` 这类标准 API，没有原生依赖。 |
 | 运行平台 | **不限** | 纯宿主插件，无浏览器端代码、无二进制、无构建脚本。 |
 | 模型 | **不限**，但问题主要出现在第三方直连的 `deepseek-v4.1-flash` | 本机 28 次泄漏全部来自这条链路；官方通道未观察到。 |
 
-> `0.2.0` 及更早的宿主没有实测过，`engines.dsh` 因此从 `0.2.1-rc.2` 起算。
-> 装到范围外的宿主上，DSH 会在安装时按 `engines` 直接拒绝。
+> 低于 `0.2.1-rc.2` 的宿主没有实测过，`engines.dsh` 因此从 `0.2.1-rc.2` 起算，并由 DSH 在安装时按 `engines` 直接拒绝。
 
 ## 安装
 
